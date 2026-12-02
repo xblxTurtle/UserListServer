@@ -1,0 +1,64 @@
+// Storage schema. Not used by the app yet: the API still runs on the in-memory repository.
+// Tables and columns are snake_case (@@map / @map); Prisma fields stay camelCase.
+
+generator client {
+  provider               = "prisma-client"
+  output                 = "../src/generated/prisma"
+  // Node runs the generated client by stripping types: ESM with `.ts` imports.
+  runtime                = "nodejs"
+  moduleFormat           = "esm"
+  generatedFileExtension = "ts"
+  importFileExtension    = "ts"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Ids are TEXT rather than @db.Uuid, so looking up a non-UUID id finds nothing instead of failing.
+
+model User {
+  id        String    @id @default(uuid())
+  firstName String    @map("first_name")
+  lastName  String    @map("last_name")
+  // Not unique: emails do not have to be unique.
+  email     String
+  role      String
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  accounts  Account[]
+
+  @@map("users")
+}
+
+// An external system a user can hold accounts in.
+model System {
+  id        String    @id @default(uuid())
+  name      String    @unique
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  accounts  Account[]
+
+  @@map("systems")
+}
+
+// A user's login in one system. A user may have several accounts, even in the same system,
+// but a username is unique within its system.
+model Account {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  systemId  String   @map("system_id")
+  username  String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  // Deleting a user deletes their accounts.
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // A system that still has accounts cannot be deleted.
+  system    System   @relation(fields: [systemId], references: [id], onDelete: Restrict)
+
+  // Also serves lookups by system_id (leading column).
+  @@unique([systemId, username])
+  // PostgreSQL does not index foreign keys on its own.
+  @@index([userId])
+  @@map("accounts")
+}

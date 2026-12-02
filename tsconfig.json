@@ -13,5 +13,5 @@
     "noUnusedParameters": true,
     "skipLibCheck": true
   },
-  "include": ["src", "scripts", "codegen.ts"]
+  "include": ["src", "scripts", "prisma", "codegen.ts", "prisma7.config.ts"]
 }

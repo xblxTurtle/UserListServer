@@ -18,6 +18,21 @@ Node version is pinned in `.nvmrc` (v22.23.2). Run `nvm use` first.
 - `npm run typecheck`: `codegen:check`, then `tsc --noEmit` (covers `src/` and `scripts/`)
 - `npm run hash-password -- <password>`: print a hash to paste into the list in `src/auth/inMemoryCredentialStore.ts`
 
+### Database (schema only, not used by the app yet)
+
+`prisma/schema.prisma` defines the PostgreSQL storage schema (Prisma 7): `users`, `systems` and `accounts`. A user has many accounts and a system has many accounts. An account is a user's login (`username`) in one system, unique per `(system_id, username)`. Deleting a user cascades to their accounts. A system with accounts cannot be deleted (`RESTRICT`). The app still runs on the in-memory repository and never imports the Prisma client.
+
+The Prisma CLI reads `DATABASE_URL` from `.env` (gitignored) through `prisma7.config.ts`, and every script passes `--config prisma7.config.ts` because the file does not have the default name.
+
+- `npm run db:migrate -- --name <name>`: create a migration from the schema and apply it. Commit the new folder in `prisma/migrations/`, and never edit an applied migration. Tables and columns are snake_case (`@@map`, `@map`), Prisma fields camelCase.
+- `npm run db:deploy`: apply pending migrations without creating any.
+- `npm run db:status`: show which migrations are applied.
+- `npm run db:reset`: drop everything in `DATABASE_URL` and reapply all migrations. Prisma blocks it for AI agents until the user gives explicit consent.
+- `npm run db:generate`: generate the client into `src/generated/prisma/` (gitignored).
+- `npm run db:seed`: insert dummy data from `prisma/seed.ts` (15 users, 3 systems, 20 accounts). Ids are fixed literals, and rows whose id already exists are skipped, so rerunning changes nothing. `db:reset` does not seed: run this after it. The seed connects through `@prisma/adapter-pg`, which Prisma 7's client requires.
+
+`tsc` also checks `prisma/` and `prisma7.config.ts`, so a schema change that breaks the seed fails `npm run typecheck` (run `db:generate` first).
+
 Environment variables:
 
 - `PORT` overrides the default port 4000. An invalid value stops startup with exit code 1.

@@ -14,15 +14,25 @@
     "codegen:check": "graphql-codegen --config codegen.ts --check",
     "typecheck": "npm run codegen:check && tsc --noEmit",
     "test": "vitest run",
-    "hash-password": "node scripts/hash-password.ts"
+    "hash-password": "node scripts/hash-password.ts",
+    "db:generate": "prisma --config prisma7.config.ts generate",
+    "db:migrate": "prisma --config prisma7.config.ts migrate dev",
+    "db:deploy": "prisma --config prisma7.config.ts migrate deploy",
+    "db:status": "prisma --config prisma7.config.ts migrate status",
+    "db:reset": "prisma --config prisma7.config.ts migrate reset",
+    "db:seed": "prisma --config prisma7.config.ts db seed"
   },
   "dependencies": {
     "@apollo/server": "^5.5.2",
     "@as-integrations/express5": "^1.1.2",
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
     "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "graphql": "^16.15.0",
-    "jose": "^6.2.18"
+    "jose": "^6.2.18",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@graphql-codegen/cli": "^8.0.0",
@@ -31,6 +41,8 @@
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/node": "^22.20.5",
+    "@types/pg": "^8.23.1",
+    "prisma": "^7.10.1",
     "typescript": "~7.0.2",
     "vitest": "^5.1.0"
   }
