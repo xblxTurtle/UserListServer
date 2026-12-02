@@ -1,13 +1,13 @@
 import assert from 'node:assert';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inMemoryCredentialStore } from './auth/inMemoryCredentialStore.ts';
-import { SESSION_COOKIE_NAME, SESSION_TTL_SECONDS } from './auth/session.ts';
+import { TOKEN_TTL_SECONDS } from './auth/token.ts';
 import { resolvers } from './schema/resolvers.ts';
-import { API_PATH, startServer, type RunningServer } from './server.ts';
+import { startServer, type RunningServer } from './server.ts';
 import { InMemoryUserRepository } from './users/InMemoryUserRepository.ts';
 import { seedUsers } from './users/seed.ts';
 
-const SESSION = { secret: 'test-session-secret-at-least-32-characters', secure: false };
+const TOKEN_CONFIG = { secret: 'test-jwt-secret-at-least-32-characters!' };
 
 let server: RunningServer;
 let repo: InMemoryUserRepository;
@@ -17,7 +17,7 @@ beforeEach(async () => {
     port: 0,
     users: repo,
     credentials: inMemoryCredentialStore,
-    session: SESSION,
+    tokenConfig: TOKEN_CONFIG,
   });
 });
 
@@ -26,43 +26,63 @@ afterEach(async () => {
   await server.stop();
 });
 
-/** `name=value` of the session cookie, ready to send back in a Cookie header. */
-function sessionCookie(response: Response): string {
-  const header = response.headers.getSetCookie().find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`));
-  assert(header !== undefined, 'no session cookie was set');
-  return header.split(';')[0];
+const LOGIN = `
+  mutation ($username: String!, $password: String!) {
+    login(username: $username, password: $password) { username token }
+  }
+`;
+
+/** Sends the login mutation, with extra headers if given. */
+function login(variables: unknown, headers: Record<string, string> = {}, target: RunningServer = server) {
+  return fetch(target.url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ query: LOGIN, variables }),
+  });
 }
 
-/** Logs in as admin on the given server and returns its session cookie. */
-async function loginCookie(target: RunningServer = server): Promise<string> {
-  return sessionCookie(
-    await fetch(new URL(`${API_PATH}/login`, target.url), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username: 'admin', password: 'admin123' }),
-    }),
-  );
+/** Logs in as admin on the given server and returns the token. */
+async function loginToken(target: RunningServer = server): Promise<string> {
+  const body = await (await login({ username: 'admin', password: 'admin123' }, {}, target)).json();
+  const token = body.data?.login?.token;
+  assert(typeof token === 'string', `login returned no token: ${JSON.stringify(body)}`);
+  return token;
+}
+
+/** The Authorization header that carries this token. */
+const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+/** Checks for a 401 with one UNAUTHENTICATED GraphQL error and no data. */
+async function expectUnauthenticated(response: Response, message = 'Not logged in') {
+  expect(response.status).toBe(401);
+  expect(response.headers.get('content-type')).toMatch(/^application\/json/);
+  const body = await response.json();
+  expect(body.data).toBeNull();
+  expect(body.errors).toHaveLength(1);
+  expect(body.errors[0]).toMatchObject({ message, extensions: { code: 'UNAUTHENTICATED' } });
 }
 
 // Logged in lazily on the first post() of a test, because hashing makes each login slow.
-let adminCookie: string | undefined;
+let adminToken: string | undefined;
 beforeEach(() => {
-  adminCookie = undefined;
+  adminToken = undefined;
 });
 
-/** A GraphQL POST as the logged-in admin. Use postWithoutSession for anonymous requests. */
+/** A GraphQL POST as the logged-in admin. Use postWithoutToken for anonymous requests. */
 async function post(body: unknown, headers: Record<string, string> = {}) {
-  adminCookie ??= await loginCookie();
-  return postWithoutSession(body, { cookie: adminCookie, ...headers });
+  adminToken ??= await loginToken();
+  return postWithoutToken(body, { ...bearer(adminToken), ...headers });
 }
 
-function postWithoutSession(body: unknown, headers: Record<string, string> = {}) {
+function postWithoutToken(body: unknown, headers: Record<string, string> = {}) {
   return fetch(server.url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
 }
+
+const USERS = { query: '{ users { id } }' };
 
 describe('HTTP server', () => {
   it('answers a users query over POST with status 200 and JSON', async () => {
@@ -133,60 +153,94 @@ describe('HTTP server', () => {
 });
 
 describe('GraphQL authentication', () => {
-  const UNAUTHENTICATED = {
-    errors: [{ message: 'Not logged in', extensions: { code: 'UNAUTHENTICATED' } }],
-  };
-
-  it('returns 401 with a GraphQL error and runs no resolver when there is no session', async () => {
+  it('returns 401 with a GraphQL error and runs no resolver without a token', async () => {
     const list = vi.spyOn(repo, 'list');
 
-    const response = await postWithoutSession({ query: '{ users { id } }' });
+    const response = await postWithoutToken(USERS);
 
-    expect(response.status).toBe(401);
-    expect(response.headers.get('content-type')).toMatch(/^application\/json/);
-    expect(await response.json()).toEqual(UNAUTHENTICATED);
+    await expectUnauthenticated(response);
     expect(list).not.toHaveBeenCalled();
   });
 
   it('returns 401 for mutations too, and changes nothing', async () => {
-    const response = await postWithoutSession({
+    const response = await postWithoutToken({
       query: 'mutation { createUser(input: { firstName: "Eve", lastName: "X", email: "eve@example.com", role: "admin" }) { id } }',
     });
 
-    expect(response.status).toBe(401);
+    await expectUnauthenticated(response);
     expect(await repo.list()).toHaveLength(seedUsers.length);
   });
 
-  it('returns 401 for a tampered session cookie', async () => {
-    const cookie = await loginCookie();
-
-    // Replaces the end of the seal, which breaks its signature.
-    const response = await postWithoutSession(
-      { query: '{ users { id } }' },
-      { cookie: `${cookie.slice(0, -4)}AAAA` },
-    );
-
-    expect(response.status).toBe(401);
-  });
-
-  it('returns 401 once the session has expired', async () => {
-    const cookie = await loginCookie();
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(Date.now() + SESSION_TTL_SECONDS * 1000);
-
-    const response = await postWithoutSession({ query: '{ users { id } }' }, { cookie });
-
-    expect(response.status).toBe(401);
-  });
-
-  it('answers with a valid session', async () => {
-    const response = await postWithoutSession({ query: '{ users { id } }' }, { cookie: await loginCookie() });
+  it('answers with a valid token in the Authorization header', async () => {
+    const response = await postWithoutToken(USERS, bearer(await loginToken()));
 
     expect(response.status).toBe(200);
     expect((await response.json()).data.users).toHaveLength(seedUsers.length);
   });
 
-  it('returns 401 for a GET query without a session', async () => {
+  it.each([
+    ['a lowercase scheme', (token: string) => `bearer ${token}`],
+    ['two spaces after the scheme', (token: string) => `Bearer  ${token}`],
+  ])('accepts %s', async (_label, header) => {
+    const response = await postWithoutToken(USERS, { authorization: header(await loginToken()) });
+
+    expect(response.status).toBe(200);
+  });
+
+  it.each([
+    ['another scheme', (token: string) => `Basic ${token}`],
+    ['the token without a scheme', (token: string) => token],
+    ['the scheme without a token', () => 'Bearer'],
+    ['a tampered token', (token: string) => `Bearer ${token.slice(0, -4)}AAAA`],
+    ['a token that is not a JWT', () => 'Bearer not-a-jwt'],
+  ])('returns 401 for %s', async (_label, header) => {
+    const response = await postWithoutToken(USERS, { authorization: header(await loginToken()) });
+
+    await expectUnauthenticated(response);
+  });
+
+  it('returns 401 for a token sent as a cookie instead of the header', async () => {
+    const response = await postWithoutToken(USERS, { cookie: `token=${await loginToken()}` });
+
+    await expectUnauthenticated(response);
+  });
+
+  it('still answers just before 5 minutes have passed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const token = await loginToken();
+
+    vi.setSystemTime(Date.now() + (TOKEN_TTL_SECONDS - 1) * 1000);
+    const response = await postWithoutToken(USERS, bearer(token));
+
+    expect(response.status).toBe(200);
+  });
+
+  it('returns 401 once the token has expired (5 minutes after login)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const token = await loginToken();
+
+    vi.setSystemTime(Date.now() + TOKEN_TTL_SECONDS * 1000);
+
+    await expectUnauthenticated(await postWithoutToken(USERS, bearer(token)));
+  });
+
+  it('returns 401 for a token signed by a server with another secret', async () => {
+    const other = await startServer({
+      port: 0,
+      users: repo,
+      credentials: inMemoryCredentialStore,
+      tokenConfig: { secret: 'another-jwt-secret-of-32-characters!!' },
+    });
+    try {
+      const token = await loginToken(other);
+
+      await expectUnauthenticated(await postWithoutToken(USERS, bearer(token)));
+    } finally {
+      await other.stop();
+    }
+  });
+
+  it('returns 401 for a GET query without a token', async () => {
     const url = new URL(server.url);
     url.searchParams.set('query', '{ users { id } }');
 
@@ -194,32 +248,32 @@ describe('GraphQL authentication', () => {
       headers: { accept: 'application/json', 'apollo-require-preflight': 'true' },
     });
 
-    expect(response.status).toBe(401);
-    expect(await response.json()).toEqual(UNAUTHENTICATED);
+    await expectUnauthenticated(response);
   });
 
-  it('lets CORS preflight requests through without a session', async () => {
+  it('lets CORS preflight requests that ask to send Authorization through without a token', async () => {
     const response = await fetch(server.url, {
       method: 'OPTIONS',
       headers: {
         origin: 'http://localhost:5173',
         'access-control-request-method': 'POST',
-        'access-control-request-headers': 'content-type',
+        'access-control-request-headers': 'content-type, authorization',
       },
     });
 
     expect(response.status).toBe(204);
     expect(response.headers.get('access-control-allow-origin')).not.toBeNull();
+    expect(response.headers.get('access-control-allow-headers')).toMatch(/authorization/i);
   });
 
-  it('serves the Sandbox landing page without a session', async () => {
+  it('serves the Sandbox landing page without a token', async () => {
     const response = await fetch(server.url, { headers: { accept: 'text/html' } });
 
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toMatch(/^text\/html/);
   });
 
-  it('never returns data to a browser-style GET without a session', async () => {
+  it('never returns data to a browser-style GET without a token', async () => {
     const url = new URL(server.url);
     url.searchParams.set('query', '{ users { email } }');
 
@@ -230,234 +284,120 @@ describe('GraphQL authentication', () => {
     expect(await response.text()).not.toContain(seedUsers[0].email);
   });
 
-  it('gives resolvers the logged-in username through the context', async () => {
+  it('gives resolvers the repository and the username from the token through the context', async () => {
     const users = vi.spyOn(resolvers.Query, 'users');
     // Started after the spy, so the schema is built with it.
     const spied = await startServer({
       port: 0,
       users: repo,
       credentials: inMemoryCredentialStore,
-      session: SESSION,
+      tokenConfig: TOKEN_CONFIG,
     });
     try {
       await fetch(spied.url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: await loginCookie(spied) },
-        body: JSON.stringify({ query: '{ users { id } }' }),
+        headers: { 'content-type': 'application/json', ...bearer(await loginToken(spied)) },
+        body: JSON.stringify(USERS),
       });
 
       expect(users).toHaveBeenCalledOnce();
-      expect(users.mock.calls[0][2]).toMatchObject({ username: 'admin' });
+      expect(users.mock.calls[0][2]).toMatchObject({ users: repo, username: 'admin' });
     } finally {
       await spied.stop();
     }
   });
 });
 
-describe('auth routes', () => {
-  function login(body: unknown) {
-    return fetch(new URL(`${API_PATH}/login`, server.url), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-  }
-
-  function getSession(cookie?: string) {
-    return fetch(new URL(`${API_PATH}/session`, server.url), {
-      headers: cookie === undefined ? {} : { cookie },
-    });
-  }
-
-  it('POST /api/login with valid credentials returns 200, the username and a session cookie', async () => {
+describe('login mutation', () => {
+  it('with valid credentials returns 200, the username and a token', async () => {
     const response = await login({ username: 'admin', password: 'admin123' });
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ username: 'admin' });
-    expect(sessionCookie(response)).toMatch(new RegExp(`^${SESSION_COOKIE_NAME}=.+`));
+    const body = await response.json();
+    expect(body).toEqual({ data: { login: { username: 'admin', token: expect.any(String) } } });
+    expect(body.data.login.token.split('.')).toHaveLength(3);
   });
 
-  it('sets an HttpOnly, SameSite=Lax cookie that lasts 5 minutes', async () => {
+  it('sets no cookie: the client sends the token back itself', async () => {
     const response = await login({ username: 'admin', password: 'admin123' });
 
-    const [header] = response.headers.getSetCookie();
-    expect(SESSION_TTL_SECONDS).toBe(300);
-    expect(header).toMatch(/Max-Age=300(;|$)/);
-    expect(header).toMatch(/HttpOnly/i);
-    expect(header).toMatch(/SameSite=Lax/i);
-    expect(header).toMatch(/Path=\//);
+    expect(response.headers.getSetCookie()).toEqual([]);
   });
 
-  it('does not put the username in the cookie in readable form', async () => {
-    const response = await login({ username: 'admin', password: 'admin123' });
+  it('needs no token (it is the only public operation)', async () => {
+    const response = await login({ username: 'demo', password: 'demo123' });
 
-    expect(sessionCookie(response)).not.toContain('admin');
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.login.username).toBe('demo');
   });
 
   it.each([
     ['wrong password', { username: 'admin', password: 'nope' }],
     ['unknown username', { username: 'nobody', password: 'admin123' }],
     ['empty values', { username: '', password: '' }],
-  ])('POST /api/login returns 401 and no cookie for %s', async (_label, body) => {
-    const response = await login(body);
+  ])('returns 401 UNAUTHENTICATED and no token for %s', async (_label, variables) => {
+    const response = await login(variables);
 
-    expect(response.status).toBe(401);
     expect(response.headers.getSetCookie()).toEqual([]);
-  });
-
-  function loginWithCookie(body: unknown, cookie: string) {
-    return fetch(new URL(`${API_PATH}/login`, server.url), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', cookie },
-      body: JSON.stringify(body),
-    });
-  }
-
-  /** The Set-Cookie header that deletes the session cookie, if the response has one. */
-  function clearingCookie(response: Response): string | undefined {
-    return response.headers
-      .getSetCookie()
-      .find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=;`) && /max-age=0/i.test(c));
-  }
-
-  it.each([
-    ['a wrong password', { username: 'admin', password: 'wrong' }],
-    ['another user with a wrong password', { username: 'demo', password: 'wrong' }],
-    ['an unknown username', { username: 'nobody', password: 'x' }],
-  ])('a 401 for %s ends an existing session by deleting its cookie', async (_label, body) => {
-    const cookie = await loginCookie();
-
-    const response = await loginWithCookie(body, cookie);
-
-    expect(response.status).toBe(401);
-    const cleared = clearingCookie(response);
-    expect(cleared).toBeDefined();
-    // Deleted with the same attributes it was set with, or the browser keeps the original.
-    expect(cleared).toMatch(/path=\//i);
-    expect(cleared).toMatch(/httponly/i);
-  });
-
-  it('a 400 (a malformed request, not a login attempt) leaves an existing session alone', async () => {
-    const cookie = await loginCookie();
-
-    const response = await loginWithCookie({ username: 'admin' }, cookie);
-
-    expect(response.status).toBe(400);
-    expect(response.headers.getSetCookie()).toEqual([]);
+    await expectUnauthenticated(response, 'Invalid username or password');
   });
 
   it.each([
-    ['missing password', { username: 'admin' }],
-    ['missing username', { password: 'admin123' }],
+    ['a missing password', { username: 'admin' }],
+    ['a missing username', { password: 'admin123' }],
     ['non-string values', { username: 1, password: true }],
-    ['an array body', ['admin', 'admin123']],
-  ])('POST /api/login returns 400 and no cookie for %s', async (_label, body) => {
-    const response = await login(body);
-
-    expect(response.status).toBe(400);
-    expect(response.headers.getSetCookie()).toEqual([]);
-  });
-
-  it('POST /api/login returns 400 when there is no JSON body', async () => {
-    const response = await fetch(new URL(`${API_PATH}/login`, server.url), { method: 'POST' });
+  ])('returns 400 for %s', async (_label, variables) => {
+    const response = await login(variables);
 
     expect(response.status).toBe(400);
   });
 
-  it('POST /api/login returns a JSON 400 for malformed JSON', async () => {
-    const response = await fetch(new URL(`${API_PATH}/login`, server.url), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: '{bad',
-    });
-
-    expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'Request body must be valid JSON' });
-  });
-
-  it('GET /api/session returns 401 when there is no session cookie', async () => {
-    const response = await getSession();
-
-    expect(response.status).toBe(401);
-  });
-
-  it('GET /api/session returns 200 and the username after login', async () => {
-    const cookie = sessionCookie(await login({ username: 'admin', password: 'admin123' }));
-
-    const response = await getSession(cookie);
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ username: 'admin' });
-  });
-
-  it('GET /api/session does not renew the cookie (TTL is fixed from login)', async () => {
-    const cookie = sessionCookie(await login({ username: 'admin', password: 'admin123' }));
-
-    const response = await getSession(cookie);
-
-    expect(response.headers.getSetCookie()).toEqual([]);
-  });
-
-  it('GET /api/session returns 401 for a tampered cookie', async () => {
-    const cookie = sessionCookie(await login({ username: 'admin', password: 'admin123' }));
-
-    const response = await getSession(`${cookie.slice(0, -4)}AAAA`);
-
-    expect(response.status).toBe(401);
-  });
-
-  it('GET /api/session still returns 200 just before 5 minutes have passed', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    const cookie = sessionCookie(await login({ username: 'admin', password: 'admin123' }));
-
-    vi.setSystemTime(Date.now() + (SESSION_TTL_SECONDS - 1) * 1000);
-    const response = await getSession(cookie);
+  it('ignores an invalid token sent along with it', async () => {
+    const response = await login({ username: 'admin', password: 'admin123' }, { authorization: 'Bearer not-a-jwt' });
 
     expect(response.status).toBe(200);
   });
 
-  it('GET /api/session returns 401 once 5 minutes have passed', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    const cookie = sessionCookie(await login({ username: 'admin', password: 'admin123' }));
+  it('a token from a new login works for the next request', async () => {
+    const response = await login({ username: 'demo', password: 'demo123' });
+    const { token } = (await response.json()).data.login;
 
-    vi.setSystemTime(Date.now() + (SESSION_TTL_SECONDS + 1) * 1000);
-    const response = await getSession(cookie);
-
-    expect(response.status).toBe(401);
+    expect((await postWithoutToken(USERS, bearer(token))).status).toBe(200);
   });
+});
 
-  it('a session sealed with a different secret is rejected', async () => {
-    const other = await startServer({
-      port: 0,
-      users: repo,
-      credentials: inMemoryCredentialStore,
-      session: { ...SESSION, secret: 'another-session-secret-of-32-characters!' },
-    });
-    try {
-      const cookie = await loginCookie(other);
+describe('removed operations and routes', () => {
+  it('has no me query', async () => {
+    const response = await post({ query: '{ me { username } }' });
 
-      expect((await getSession(cookie)).status).toBe(401);
-    } finally {
-      await other.stop();
-    }
+    expect(response.status).toBe(400);
+    expect((await response.json()).errors[0].extensions.code).toBe('GRAPHQL_VALIDATION_FAILED');
   });
 
   it.each([
+    ['POST', '/api/login'],
+    ['GET', '/api/session'],
     ['POST', '/login'],
     ['GET', '/session'],
-  ])('%s %s at the root returns 404: auth routes live under /api only', async (method, path) => {
-    const response = await fetch(new URL(path, server.url), { method });
+  ])('%s %s returns 404: auth is GraphQL only', async (method, path) => {
+    const response = await fetch(new URL(path, server.url), {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: method === 'POST' ? JSON.stringify({ username: 'admin', password: 'admin123' }) : undefined,
+    });
 
     expect(response.status).toBe(404);
   });
+});
 
-  it('refuses to start with a session secret shorter than 32 characters', async () => {
+describe('startup', () => {
+  it('refuses to start with a token secret shorter than 32 characters', async () => {
     await expect(
       startServer({
         port: 0,
         users: repo,
         credentials: inMemoryCredentialStore,
-        session: { secret: 'too-short', secure: false },
+        tokenConfig: { secret: 'too-short' },
       }),
     ).rejects.toThrow(/32 characters/);
   });

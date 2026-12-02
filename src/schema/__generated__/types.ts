@@ -19,9 +19,25 @@ export type CreateUserInput = {
   role: Scalars['String']['input'];
 };
 
+/** What a successful login returns. */
+export type LoginResult = {
+  __typename: 'LoginResult';
+  /**
+   * A JWT, valid for 5 minutes. Send it on every other operation as the header
+   * Authorization: Bearer <token>
+   */
+  token: Scalars['String']['output'];
+  username: Scalars['String']['output'];
+};
+
 export type Mutation = {
   __typename: 'Mutation';
   createUser: User;
+  /**
+   * Returns a token for the user. Wrong credentials fail with UNAUTHENTICATED and
+   * HTTP status 401.
+   */
+  login: LoginResult;
   /** Fails with NOT_FOUND when no user has this id. */
   updateUser: User;
 };
@@ -32,11 +48,21 @@ export type MutationCreateUserArgs = {
 };
 
 
+export type MutationLoginArgs = {
+  password: Scalars['String']['input'];
+  username: Scalars['String']['input'];
+};
+
+
 export type MutationUpdateUserArgs = {
   id: Scalars['ID']['input'];
   input: UpdateUserInput;
 };
 
+/**
+ * Every operation except login needs a valid token in the Authorization header
+ * (Bearer). Without one it fails with UNAUTHENTICATED and HTTP status 401.
+ */
 export type Query = {
   __typename: 'Query';
   /** Returns null when no user has this id. */
@@ -45,6 +71,10 @@ export type Query = {
 };
 
 
+/**
+ * Every operation except login needs a valid token in the Authorization header
+ * (Bearer). Without one it fails with UNAUTHENTICATED and HTTP status 401.
+ */
 export type QueryUserArgs = {
   id: Scalars['ID']['input'];
 };
@@ -149,6 +179,7 @@ export type ResolversTypes = {
   Boolean: ResolverTypeWrapper<Scalars['Boolean']['output']>;
   CreateUserInput: CreateUserInput;
   ID: ResolverTypeWrapper<Scalars['ID']['output']>;
+  LoginResult: ResolverTypeWrapper<LoginResult>;
   Mutation: ResolverTypeWrapper<Record<PropertyKey, never>>;
   Query: ResolverTypeWrapper<Record<PropertyKey, never>>;
   String: ResolverTypeWrapper<Scalars['String']['output']>;
@@ -161,6 +192,7 @@ export type ResolversParentTypes = {
   Boolean: Scalars['Boolean']['output'];
   CreateUserInput: CreateUserInput;
   ID: Scalars['ID']['output'];
+  LoginResult: LoginResult;
   Mutation: Record<PropertyKey, never>;
   Query: Record<PropertyKey, never>;
   String: Scalars['String']['output'];
@@ -168,8 +200,14 @@ export type ResolversParentTypes = {
   User: User;
 };
 
+export type LoginResultResolvers<ContextType = AppContext, ParentType extends ResolversParentTypes['LoginResult'] = ResolversParentTypes['LoginResult']> = {
+  token?: Resolver<ResolversTypes['String'], ParentType, ContextType>;
+  username?: Resolver<ResolversTypes['String'], ParentType, ContextType>;
+};
+
 export type MutationResolvers<ContextType = AppContext, ParentType extends ResolversParentTypes['Mutation'] = ResolversParentTypes['Mutation']> = {
   createUser?: Resolver<ResolversTypes['User'], ParentType, ContextType, RequireFields<MutationCreateUserArgs, 'input'>>;
+  login?: Resolver<ResolversTypes['LoginResult'], ParentType, ContextType, RequireFields<MutationLoginArgs, 'password' | 'username'>>;
   updateUser?: Resolver<ResolversTypes['User'], ParentType, ContextType, RequireFields<MutationUpdateUserArgs, 'id' | 'input'>>;
 };
 
@@ -189,6 +227,7 @@ export type UserResolvers<ContextType = AppContext, ParentType extends Resolvers
 };
 
 export type Resolvers<ContextType = AppContext> = {
+  LoginResult?: LoginResultResolvers<ContextType>;
   Mutation?: MutationResolvers<ContextType>;
   Query?: QueryResolvers<ContextType>;
   User?: UserResolvers<ContextType>;

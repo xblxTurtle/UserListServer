@@ -1,5 +1,5 @@
 /**
- * Storage abstraction for login credentials. The auth routes depend only on
+ * Storage abstraction for login credentials. The login mutation depends only on
  * this interface, so the in-memory implementation can later be swapped.
  */
 export interface CredentialStore {

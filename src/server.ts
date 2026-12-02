@@ -5,28 +5,24 @@ import { ApolloServerPluginDrainHttpServer } from '@apollo/server/plugin/drainHt
 import { expressMiddleware } from '@as-integrations/express5';
 import cors from 'cors';
 import express from 'express';
-import { createAuthRouter } from './auth/authRouter.ts';
-import { requireSession } from './auth/requireSession.ts';
 import type { CredentialStore } from './auth/CredentialStore.ts';
-import { createSessionReader, type SessionConfig } from './auth/session.ts';
+import { createTokenService, parseBearer, type TokenConfig } from './auth/token.ts';
 import type { AppContext } from './context.ts';
 import { resolvers } from './schema/resolvers.ts';
 import { typeDefs } from './schema/typeDefs.ts';
 import type { UserRepository } from './users/UserRepository.ts';
 
 export const GRAPHQL_PATH = '/graphql';
-/** Prefix of every REST route. */
-export const API_PATH = '/api';
 
 export interface ServerOptions {
   /** Port to listen on; 0 picks a free port. */
   port: number;
   /** Shared by every request, so changes persist between requests. */
   users: UserRepository;
-  /** Checked by POST /api/login. */
+  /** Checked by the login mutation. */
   credentials: CredentialStore;
-  /** Session cookie settings for the auth routes and the session check on /graphql. */
-  session: SessionConfig;
+  /** Signs the tokens login returns and verifies the ones requests send. */
+  tokenConfig: TokenConfig;
 }
 
 export interface RunningServer {
@@ -39,11 +35,10 @@ export async function startServer({
   port,
   users,
   credentials,
-  session,
+  tokenConfig,
 }: ServerOptions): Promise<RunningServer> {
-  // Created first: it throws on a bad session secret before anything starts.
-  const getSession = createSessionReader(session);
-  const authRouter = createAuthRouter(credentials, getSession);
+  // Created first: it throws on a bad token secret before anything starts.
+  const tokens = createTokenService(tokenConfig);
 
   const app = express();
   const httpServer = http.createServer(app);
@@ -58,19 +53,17 @@ export async function startServer({
 
   app.use(
     GRAPHQL_PATH,
-    // Any origin, without credentials. The UI reaches /graphql same-origin through its Vite proxy.
-    // Before the session check, so CORS preflights (which carry no cookie) are answered.
+    // Any origin. The token travels in the Authorization header, which cors() allows in preflights.
     cors<cors.CorsRequest>(),
-    requireSession(getSession),
     express.json(),
     expressMiddleware(server, {
-      // requireSession has already rejected requests without a session.
-      context: async ({ res }) => ({ users, username: res.locals.username as string }),
+      // Resolvers check the username themselves (requireUsername), so login can run without a token.
+      context: async ({ req }) => {
+        const token = parseBearer(req.headers.authorization);
+        return { users, credentials, tokens, username: token === null ? null : await tokens.verify(token) };
+      },
     }),
   );
-
-  // POST /api/login and GET /api/session. No CORS: the UI reaches them same-origin through its Vite proxy.
-  app.use(API_PATH, authRouter);
 
   try {
     await new Promise<void>((resolve, reject) => {

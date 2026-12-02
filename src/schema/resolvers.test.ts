@@ -1,6 +1,8 @@
 import assert from 'node:assert';
 import { ApolloServer } from '@apollo/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CredentialStore } from '../auth/CredentialStore.ts';
+import { createTokenService } from '../auth/token.ts';
 import type { AppContext } from '../context.ts';
 import { resolvers } from './resolvers.ts';
 import { typeDefs } from './typeDefs.ts';
@@ -22,6 +24,12 @@ const UPDATE_USER = `
   }
 `;
 
+const LOGIN = `
+  mutation ($username: String!, $password: String!) {
+    login(username: $username, password: $password) { username token }
+  }
+`;
+
 const validCreateInput = {
   firstName: 'Kate',
   lastName: 'Moore',
@@ -33,19 +41,35 @@ const invalidEmails = ['not-an-email', 'a@b', '@example.com', 'kate@', 'kate moo
 
 const server = new ApolloServer<AppContext>({ typeDefs, resolvers });
 
+/** Accepts admin / admin123 only. A fake, because real hashing makes every login slow. */
+const credentials: CredentialStore = {
+  verify: async (username, password) => username === 'admin' && password === 'admin123',
+};
+
+const tokens = createTokenService({ secret: 'test-jwt-secret-at-least-32-characters!' });
+
 let repo: InMemoryUserRepository;
 
 beforeEach(() => {
   repo = new InMemoryUserRepository(seedUsers);
 });
 
-async function run(query: string, variables?: Record<string, unknown>) {
-  const response = await server.executeOperation(
-    { query, variables },
-    { contextValue: { users: repo, username: 'admin' } },
-  );
+/**
+ * A context logged in as admin, unless another username is given. `null` means the request had no
+ * valid token (the context function verifies it before any resolver runs).
+ */
+function context(username: string | null = 'admin'): AppContext {
+  return { users: repo, credentials, tokens, username };
+}
+
+async function execute(query: string, variables?: Record<string, unknown>, username: string | null = 'admin') {
+  const response = await server.executeOperation({ query, variables }, { contextValue: context(username) });
   assert(response.body.kind === 'single');
-  return response.body.singleResult;
+  return { result: response.body.singleResult, status: response.http.status };
+}
+
+async function run(query: string, variables?: Record<string, unknown>, username: string | null = 'admin') {
+  return (await execute(query, variables, username)).result;
 }
 
 function errorCode(result: Awaited<ReturnType<typeof run>>) {
@@ -295,22 +319,119 @@ describe('what resolvers return', () => {
   const apiUser = { __typename: 'User' };
 
   it('users converts every user', async () => {
-    const result = await Query.users({}, {}, { users: repo, username: 'admin' });
+    const result = await Query.users({}, {}, context());
     expect(result).toStrictEqual(seedUsers.map((user) => ({ ...apiUser, ...user })));
   });
 
   it('user converts the user', async () => {
-    const result = await Query.user({}, { id }, { users: repo, username: 'admin' });
+    const result = await Query.user({}, { id }, context());
     expect(result).toStrictEqual({ ...apiUser, ...seedUsers[1] });
   });
 
   it('createUser converts the created user', async () => {
-    const result = await Mutation.createUser({}, { input: validCreateInput }, { users: repo, username: 'admin' });
+    const result = await Mutation.createUser({}, { input: validCreateInput }, context());
     expect(result).toMatchObject(apiUser);
   });
 
   it('updateUser converts the updated user', async () => {
-    const result = await Mutation.updateUser({}, { id, input: {} }, { users: repo, username: 'admin' });
+    const result = await Mutation.updateUser({}, { id, input: {} }, context());
     expect(result).toMatchObject(apiUser);
+  });
+});
+
+describe('authentication', () => {
+  const { Query, Mutation } = resolvers;
+  const id = seedUsers[1].id;
+
+  /** Every resolver except login, so a new one that forgets the token check fails here. */
+  const guarded = [
+    ...Object.entries(Query).map(([name, resolve]) => [`Query.${name}`, resolve] as const),
+    ...Object.entries(Mutation)
+      .filter(([name]) => name !== 'login')
+      .map(([name, resolve]) => [`Mutation.${name}`, resolve] as const),
+  ];
+
+  it('checks the token in every Query and Mutation resolver except login', () => {
+    expect(guarded.map(([name]) => name)).toEqual(
+      expect.arrayContaining(['Query.users', 'Query.user', 'Mutation.createUser', 'Mutation.updateUser']),
+    );
+    expect(guarded.map(([name]) => name)).not.toContain('Mutation.login');
+  });
+
+  it('has no me query any more', () => {
+    expect(Object.keys(Query)).not.toContain('me');
+  });
+
+  it.each(guarded)('%s rejects with UNAUTHENTICATED (401) without a token and never reaches the repository', async (_name, resolve) => {
+    const calls = (['list', 'getById', 'create', 'update'] as const).map((method) => vi.spyOn(repo, method));
+
+    // Arguments don't matter: the token check runs first.
+    const call = (resolve as (...args: unknown[]) => Promise<unknown>)({}, { id, input: validCreateInput }, context(null));
+
+    await expect(call).rejects.toMatchObject({
+      message: 'Not logged in',
+      extensions: { code: 'UNAUTHENTICATED', http: { status: 401 } },
+    });
+    for (const spy of calls) expect(spy).not.toHaveBeenCalled();
+  });
+
+  // `user` is nullable, so GraphQL keeps `data` and sets only that field to null.
+  it.each([
+    ['users', USERS, undefined, null],
+    ['user', USER, { id }, { user: null }],
+    ['createUser', CREATE_USER, { input: validCreateInput }, null],
+    ['updateUser', UPDATE_USER, { id, input: { firstName: 'Bobby' } }, null],
+  ])('%s answers HTTP 401 with an UNAUTHENTICATED error and no data without a token', async (_name, query, variables, data) => {
+    const { result, status } = await execute(query, variables, null);
+
+    expect(status).toBe(401);
+    expect(result.data).toEqual(data);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors?.[0]).toMatchObject({ message: 'Not logged in', extensions: { code: 'UNAUTHENTICATED' } });
+    // The http extension sets the status only, and stays out of the response body.
+    expect(result.errors?.[0]?.extensions?.http).toBeUndefined();
+    expect(await repo.list()).toEqual(seedUsers);
+  });
+
+  describe('Mutation.login', () => {
+    it('with valid credentials returns the username and a token for it', async () => {
+      const { result, status } = await execute(LOGIN, { username: 'admin', password: 'admin123' }, null);
+
+      expect(result.errors).toBeUndefined();
+      expect(status).toBeUndefined(); // Apollo's default, 200
+      const login = (result.data as { login: { username: string; token: string } }).login;
+      expect(login.username).toBe('admin');
+      expect(await tokens.verify(login.token)).toBe('admin');
+    });
+
+    it('works without a token (login is the one public operation)', async () => {
+      const result = await run(LOGIN, { username: 'admin', password: 'admin123' }, null);
+
+      expect(result.errors).toBeUndefined();
+    });
+
+    it.each([
+      ['a wrong password', { username: 'admin', password: 'nope' }],
+      ['an unknown username', { username: 'nobody', password: 'admin123' }],
+      ['empty values', { username: '', password: '' }],
+    ])('with %s answers 401 UNAUTHENTICATED and no token', async (_label, variables) => {
+      const sign = vi.spyOn(tokens, 'sign');
+
+      const { result, status } = await execute(LOGIN, variables, null);
+
+      expect(status).toBe(401);
+      expect(result.data).toBeNull();
+      expect(result.errors?.[0]).toMatchObject({
+        message: 'Invalid username or password',
+        extensions: { code: 'UNAUTHENTICATED' },
+      });
+      expect(sign).not.toHaveBeenCalled();
+    });
+
+    it('returns a converted LoginResult', async () => {
+      const result = await Mutation.login({}, { username: 'admin', password: 'admin123' }, context(null));
+
+      expect(result).toStrictEqual({ __typename: 'LoginResult', username: 'admin', token: expect.any(String) });
+    });
   });
 });

@@ -14,26 +14,22 @@ function parsePort(value: string | undefined): number {
   return port;
 }
 
-// Development only: anyone with the source can forge sessions with it.
-const DEV_SESSION_SECRET = 'dev-only-session-secret-do-not-use-in-production';
+// Development only: anyone with the source can forge tokens with it.
+const DEV_JWT_SECRET = 'dev-only-jwt-secret-do-not-use-in-production';
 
-function readSessionSecret(value: string | undefined, production: boolean): string {
+function readJwtSecret(value: string | undefined, production: boolean): string {
   if (value !== undefined && value !== '') return value;
-  if (production) throw new Error('SESSION_SECRET must be set in production');
-  console.warn('SESSION_SECRET is not set; using an insecure development secret.');
-  return DEV_SESSION_SECRET;
+  if (production) throw new Error('JWT_SECRET must be set in production');
+  console.warn('JWT_SECRET is not set; using an insecure development secret.');
+  return DEV_JWT_SECRET;
 }
 
 try {
   const port = parsePort(process.env.PORT);
   const users = new InMemoryUserRepository(seedUsers);
   const production = process.env.NODE_ENV === 'production';
-  const session = {
-    secret: readSessionSecret(process.env.SESSION_SECRET, production),
-    // Browsers drop Secure cookies over plain HTTP, so only require HTTPS in production.
-    secure: production,
-  };
-  const { url } = await startServer({ port, users, credentials: inMemoryCredentialStore, session });
+  const tokenConfig = { secret: readJwtSecret(process.env.JWT_SECRET, production) };
+  const { url } = await startServer({ port, users, credentials: inMemoryCredentialStore, tokenConfig });
   console.log(`GraphQL server ready at ${url}`);
 } catch (error) {
   console.error('Failed to start server:', error);

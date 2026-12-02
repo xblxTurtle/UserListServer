@@ -28,6 +28,20 @@ input UpdateUserInput {
   role: String
 }
 
+"What a successful login returns."
+type LoginResult {
+  username: String!
+  """
+  A JWT, valid for 5 minutes. Send it on every other operation as the header
+  Authorization: Bearer <token>
+  """
+  token: String!
+}
+
+"""
+Every operation except login needs a valid token in the Authorization header
+(Bearer). Without one it fails with UNAUTHENTICATED and HTTP status 401.
+"""
 type Query {
   users: [User!]!
   "Returns null when no user has this id."
@@ -35,6 +49,11 @@ type Query {
 }
 
 type Mutation {
+  """
+  Returns a token for the user. Wrong credentials fail with UNAUTHENTICATED and
+  HTTP status 401.
+  """
+  login(username: String!, password: String!): LoginResult!
   createUser(input: CreateUserInput!): User!
   "Fails with NOT_FOUND when no user has this id."
   updateUser(id: ID!, input: UpdateUserInput!): User!

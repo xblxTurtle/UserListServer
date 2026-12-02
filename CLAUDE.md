@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-This is the backend of a full-stack "user list" app: a GraphQL API built with Apollo Server 5 and `graphql` 16, written in TypeScript. Clients can list users, get one user, create a user and update a user. Two REST routes, `POST /api/login` and `GET /api/session`, handle authentication with an encrypted session cookie (iron-session). `/graphql` requires that session. Data is kept in memory and resets to the seed data on every restart. A database will replace the in-memory store later. The frontend lives in the sibling `../UserListUI`.
+This is the backend of a full-stack "user list" app: a GraphQL API built with Apollo Server 5 and `graphql` 16, written in TypeScript. Clients can list users, get one user, create a user and update a user. Auth is part of GraphQL too: the `login` mutation returns a JWT, clients send it as `Authorization: Bearer <token>`, and every other operation requires it. There are no REST routes and no cookies. Data is kept in memory and resets to the seed data on every restart. A database will replace the in-memory store later. The frontend lives in the sibling `../UserListUI`.
 
 ## Commands
 
@@ -21,8 +21,8 @@ Node version is pinned in `.nvmrc` (v22.23.2). Run `nvm use` first.
 Environment variables:
 
 - `PORT` overrides the default port 4000. An invalid value stops startup with exit code 1.
-- `SESSION_SECRET` encrypts the session cookie and must be at least 32 characters, or startup fails. When it is unset, a fixed development secret is used and a warning is printed. With `NODE_ENV=production` it is required.
-- `NODE_ENV=production` also marks the cookie `Secure`. Otherwise it is not, because browsers drop `Secure` cookies over plain-HTTP localhost.
+- `JWT_SECRET` signs the tokens (HS256) and must be at least 32 characters, or startup fails. When it is unset, a fixed development secret is used and a warning is printed. With `NODE_ENV=production` it is required. Changing it invalidates every token already issued.
+- `NODE_ENV=production` makes `JWT_SECRET` required.
 
 ## TypeScript without a build step
 
@@ -64,12 +64,13 @@ List every field in the mapper and never spread. A storage-only column then stay
 
 ## Structure
 
-- `src/index.ts`: entry point. Reads `PORT`, `SESSION_SECRET` and `NODE_ENV`, creates one `InMemoryUserRepository(seedUsers)` and calls `startServer` with it and `inMemoryCredentialStore`.
-- `src/server.ts`: `startServer({ port, users, credentials, session })` builds an Express 5 app, mounts Apollo at `/graphql` (`GRAPHQL_PATH`) with `cors()`, `requireSession`, `express.json()` and `expressMiddleware` from `@as-integrations/express5`, and returns `{ url, stop }`. `url` is the full GraphQL endpoint. `ApolloServerPluginDrainHttpServer` makes `stop()` close the HTTP server too. The `context` function hands the same repository to every request, plus the `username` that `requireSession` put in `res.locals`. It creates one `createSessionReader(session)` and gives it to both the auth router and `requireSession`. It also mounts the auth router under `/api` (`API_PATH`). Every REST route lives under `/api`, so mount new routers there too. Other paths return Express's 404.
-- `src/context.ts`: `AppContext`, which is `{ users: UserRepository; username: string }`. `username` is always set, because requests without a session never reach a resolver.
+- `src/index.ts`: entry point. Reads `PORT`, `JWT_SECRET` and `NODE_ENV`, creates one `InMemoryUserRepository(seedUsers)` and calls `startServer` with it, `inMemoryCredentialStore` and the token config.
+- `src/server.ts`: `startServer({ port, users, credentials, tokenConfig })` builds an Express 5 app, mounts Apollo at `/graphql` (`GRAPHQL_PATH`) with `cors()`, `express.json()` and `expressMiddleware` from `@as-integrations/express5`, and returns `{ url, stop }`. `url` is the full GraphQL endpoint. `ApolloServerPluginDrainHttpServer` makes `stop()` close the HTTP server too. It creates one `createTokenService(tokenConfig)`. For each request the `context` function reads the `Authorization` header with `parseBearer`, verifies the token and puts the username (or `null`) in the context, along with the same repository, credential store and token service. There is no auth middleware: resolvers check the username themselves. Other paths return Express's 404.
+- `src/context.ts`: `AppContext`, which is `{ users: UserRepository; credentials: CredentialStore; tokens: TokenService; username: string | null }`. `username` is `null` when the request has no valid token.
 - `src/schema/typeDefs.graphql`: the schema (SDL). `typeDefs.ts` reads it from disk once at startup.
 - `src/schema/__generated__/types.ts`: generated API types.
-- `src/schema/resolvers.ts`: thin resolvers. They validate and convert input, call the repository from the context, convert the result and turn a missing user into an error.
+- `src/schema/resolvers.ts`: thin resolvers. Every resolver except `login` starts with `requireUsername(ctx.username)`. They validate and convert input, call the repository from the context, convert the result and turn a missing user into an error. `login` is described under Auth rules.
+- `src/api/auth.ts`: `requireUsername(username)`, `invalidCredentials()` and `toGqlLoginResult(username, token)`. Both errors are `UNAUTHENTICATED` with `extensions.http.status: 401`, which makes Apollo answer with HTTP 401. Apollo leaves `http` out of the response body.
 - `src/api/userValidation.ts`: `parseCreateUserInput` and `parseUpdateUserInput`.
 - `src/api/userMapper.ts`: converts between API types and model types.
 - `src/users/`:
@@ -77,13 +78,11 @@ List every field in the mapper and never spread. A storage-only column then stay
   - `UserRepository.ts`: the async storage interface (`list`, `getById`, `create`, `update`).
   - `InMemoryUserRepository.ts`: implements it with a `Map`.
   - `seed.ts`: 10 sample users.
-- `src/auth/`: login and sessions. It is separate from `src/users/` and must never import from it: a credential is who may log in, not a user in the list.
+- `src/auth/`: login and tokens. It is separate from `src/users/` and must never import from it: a credential is who may log in, not a user in the list.
   - `CredentialStore.ts`: the async interface, `verify(username, password): Promise<boolean>`.
   - `inMemoryCredentialStore.ts`: the hardcoded logins (`{ username, passwordHash }`) and the store, in one module. The logins are stored as precomputed hashes only, with no plaintext passwords in source. The store is a plain object, `inMemoryCredentialStore`, that implements `CredentialStore` over a `Map`. For an unknown username it still verifies against a dummy hash, so response times don't reveal which usernames exist.
   - `password.ts`: `hashPassword` and `verifyPassword`, using async `node:crypto` scrypt with a random salt, stored as `scrypt$<salt>$<hash>` (base64url) and compared with `timingSafeEqual`. A malformed hash verifies as `false` and never throws.
-  - `session.ts`: `SessionData` (`{ username? }`), `SessionConfig` (`{ secret, secure }`), `sessionOptions()`, which rejects secrets under 32 characters, and `createSessionReader(config)`, which returns the `(req, res) => session` function everything else uses.
-  - `requireSession.ts`: Express middleware for `/graphql`, described under Auth rules.
-  - `authRouter.ts`: `createAuthRouter(credentials, getSession)`, where `getSession` comes from `createSessionReader`. Its routes are relative (`/login`, `/session`), and `server.ts` mounts it under `/api`. `express.json()` is applied to `/login` only.
+  - `token.ts` (uses `jose`): `TOKEN_TTL_SECONDS` (300), `TokenConfig` (`{ secret }`), `createTokenService(config)`, which rejects secrets under 32 characters and returns `{ sign(username), verify(token) }`, and `parseBearer(header)`. `sign` makes an HS256 JWT whose claims are only `sub` (the username), `iat` and `exp` (`iat` + 300, from one clock reading). `verify` returns the username, or `null` for any bad token, and never throws for one. It accepts only HS256 and requires `sub` and `exp`. `parseBearer` returns the token from `Bearer <token>` (scheme in any case, any whitespace before the token, exactly one token), or `null`.
 - `scripts/hash-password.ts`: CLI behind `npm run hash-password`.
 
 Resolvers depend only on the `UserRepository` interface. To add a database, write another implementation and pass it to `startServer` in `index.ts`. The schema and resolvers stay the same. If the stored shape changes, update `User.ts` and the mapper.
@@ -100,19 +99,15 @@ Resolvers depend only on the `UserRepository` interface. To add a database, writ
 
 ## Auth rules
 
-- `POST /api/login` takes JSON `{ username, password }`. It returns 200 `{ username }` and sets the `userlist_session` cookie when the credentials match, 401 `{ error }` when they don't (wrong password, unknown username or empty strings), and 400 `{ error }` when either field is missing or not a string, or the body isn't a JSON object. Unparseable JSON also gets a JSON 400, from the router's error handler.
-- A 401 from `POST /api/login` also ends an existing session. `destroy()` sends a `Set-Cookie` that deletes the cookie, with the same `Path` and `HttpOnly` it was set with, so the browser drops it. This only happens when a session exists, so a visitor without one gets no `Set-Cookie` at all. A 400 is a malformed request, not a login attempt, so it leaves the session alone.
-  - Sessions are stateless: the encrypted cookie is the whole session. `destroy()` makes the browser forget it, but a copy of the old cookie replayed by hand still verifies until it expires. Revoking a session for real would need server-side state, such as a session store or a revocation list.
-- `GET /api/session` returns 200 `{ username }` for a valid cookie, and 401 `{ error }` when the cookie is missing, tampered with, sealed with another secret or expired.
-- The cookie is `HttpOnly`, `SameSite=Lax`, `Path=/` and `Max-Age=300`. The session lasts 5 minutes from login and is never renewed: `/api/session` never calls `save()`.
-- Iron accepts a seal for 60 seconds past its `ttl` to allow for clock skew, so `sessionOptions` sets the seal `ttl` to 300 − 60. The server then rejects the cookie at exactly 5 minutes, the same moment the browser drops it. Keep the two in step if the TTL changes.
-- Call `session.save()` before sending the response, or the `Set-Cookie` header is lost.
-- `/graphql` requires a valid session. `requireSession` runs after `cors()`, so CORS preflights are answered without one, and before `express.json()`, so a rejected request's body is never parsed.
-  - Without a valid session it answers 401 with `{ errors: [{ message: 'Not logged in', extensions: { code: 'UNAUTHENTICATED' } }] }` (`UNAUTHENTICATED_BODY`), and no resolver runs. A cookie that is missing, tampered with, sealed with another secret or expired all count as no session.
-  - It only reads the session and never calls `save()`, so GraphQL traffic doesn't renew it.
-  - One exception: a `GET` that prefers `text/html` passes through, because that's the browser loading the Apollo Sandbox page. Apollo answers it with the static page and never runs a query, and a test checks that no data leaks. Queries sent from Sandbox need a session like any other. A browser that logged in through the UI has one, because cookies ignore the port.
-  - `resolvers.test.ts` builds the context by hand, so it passes `username` itself.
-- Usernames are matched exactly (case-sensitive). The session holds only the username.
+- `login(username: String!, password: String!): LoginResult!` is the only operation that needs no token. With matching credentials it returns `{ username, token }` with status 200. Otherwise (wrong password, unknown username or empty strings) it fails with `UNAUTHENTICATED`, the message "Invalid username or password" and status 401. A missing or non-string argument fails GraphQL validation with 400 before any resolver runs. A token sent along with `login` is ignored, valid or not. It sets no cookie.
+- Every other operation calls `requireUsername(ctx.username)` before anything else. Without a valid token it fails with `UNAUTHENTICATED`, the message "Not logged in" and status 401, and the repository is never called.
+  - A missing header, another scheme (`Basic ...`), a bare token, or a token that is malformed, tampered with, signed with another secret or algorithm (`alg: none` included), expired or without `sub` all count as no token. So does a token sent as a cookie.
+  - A nullable field such as `user` comes back as `null` next to the error.
+  - A test in `resolvers.test.ts` calls every Query and Mutation resolver except `login` without a username, so a new resolver that forgets the check fails it.
+- The token is valid for 5 minutes from login and is never renewed. There is no clock tolerance, so it is rejected exactly at 5 minutes.
+- Tokens are stateless: the server keeps no record of them. One can't be revoked before it expires (a failed login, for example, no longer ends anything), and changing `JWT_SECRET` invalidates them all. Real revocation would need server-side state, such as a denylist.
+- Apollo serves the Sandbox page at `/graphql` to a browser without a token, because loading it runs no resolver. Queries sent from Sandbox need a token like any other: run `login` there, then add the `Authorization: Bearer <token>` header in Sandbox's headers panel.
+- Usernames are matched exactly (case-sensitive). The token holds only the username.
 
 ## Validation and errors
 
@@ -127,15 +122,16 @@ Resolvers depend only on the `UserRepository` interface. To add a database, writ
 - Tests sit next to their source as `*.test.ts`, which Vitest finds by default with no config file.
 - `src/users/InMemoryUserRepository.test.ts`: tests the repository directly.
 - `src/api/userMapper.test.ts`: tests the conversions, including that storage-only and omitted fields are dropped. Its `@ts-expect-error` lines are checked by `npm run typecheck`, not by `npm test`.
-- `src/schema/resolvers.test.ts`: runs real operations through `ApolloServer.executeOperation` with a new repository per test. Narrow the result with `assert(response.body.kind === 'single')`. It also checks what reaches the repository, and calls resolvers directly to check that results are converted.
-- `src/server.test.ts`: starts a real server per test with `startServer({ port: 0, ... })` and sends requests with `fetch`. It covers HTTP status codes, routing, CORS, the context and the auth routes. Node's `fetch` does not keep cookies, so the auth tests read `headers.getSetCookie()` and send the cookie back by hand. `post()` sends GraphQL as the logged-in `admin`: it logs in on its first call in each test, because hashing makes logins slow. `postWithoutSession()` sends no cookie, and `loginCookie(server?)` returns a fresh cookie. To tamper with a cookie, replace its last characters (`slice(0, -4) + 'AAAA'`). Appending one character still verifies, because base64 decoding ignores a stray trailing character. The expiry tests use `vi.useFakeTimers({ toFake: ['Date'] })`. Fake only `Date`, because faking timers hangs `fetch`.
+- `src/schema/resolvers.test.ts`: runs real operations through `ApolloServer.executeOperation` with a new repository per test. Narrow the result with `assert(response.body.kind === 'single')`. It also checks what reaches the repository, and calls resolvers directly to check that results are converted. `context(username?)` builds the context logged in as `admin` by default (`null` means no valid token), with a real token service and a fake credential store that accepts `admin` / `admin123`, so no test waits on hashing. `response.http.status` is the status a resolver error set, and `undefined` means 200.
+- `src/server.test.ts`: starts a real server per test with `startServer({ port: 0, ... })` and sends requests with `fetch`. It covers HTTP status codes, routing, CORS, the context, the `Authorization` header and the `login` mutation. `post()` sends GraphQL as the logged-in `admin`: it logs in on its first call in each test, because hashing makes logins slow. `postWithoutToken()` sends no token, `login(variables, headers?)` sends the mutation, `loginToken(server?)` returns a fresh token, `bearer(token)` builds the header, and `expectUnauthenticated(response, message?)` checks a 401. To tamper with a token, replace its last characters (`slice(0, -4) + 'AAAA'`). The expiry tests use `vi.useFakeTimers({ toFake: ['Date'] })`. Fake only `Date`, because faking timers hangs `fetch`.
+- `src/auth/token.test.ts`: tests signing, verifying (expiry at 4:59 and 5:00, tampering, another secret, `alg: none`, another algorithm, missing claims) and `parseBearer`.
 - `src/auth/password.test.ts` and `src/auth/inMemoryCredentialStore.test.ts`: test hashing and the store. The store is a single module-level object, so its tests and the auth tests in `server.test.ts` use the hardcoded logins (`admin` / `admin123`, `demo` / `demo123`). These plaintext passwords appear only in tests.
 - New behavior is written test-first: add the tests, confirm they fail, then implement.
 
 ## Known limitations
 
-- CORS allows any origin on `/graphql` (`cors()` with no options), without credentials. A cross-origin browser call can't send the session cookie, so it gets a 401. The `/api` routes have no CORS at all. The UI doesn't need it, because its Vite dev and preview servers proxy `/graphql` and `/api` to this server, so the browser stays same-origin. A deployment without that proxy would need CORS with a fixed `origin` and `credentials: true`.
-- Resolvers don't check per-user permissions: any logged-in user can read and change every user. There is no logout route.
+- CORS allows any origin on `/graphql` (`cors()` with no options). Preflights allow the `Authorization` header, so a cross-origin client can send its token. That is fine for a token held by the client, but a production deployment should still restrict `origin`.
+- Resolvers don't check per-user permissions: any logged-in user can read and change every user. There is no logout mutation.
 - Typecheck cannot catch these changes, so check them by hand and with tests:
   - a new optional argument that a resolver ignores, or any new argument on a `User` field (a required operation argument is caught only by the direct resolver calls in `resolvers.test.ts`);
   - a new Subscription type, until it is added to `AppResolvers`;
