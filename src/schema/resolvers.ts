@@ -1,4 +1,5 @@
 import { GraphQLError } from 'graphql';
+import { Prisma } from '../generated/prisma/client.ts';
 import { invalidCredentials, requireUsername, toGqlLoginResult } from '../api/auth.ts';
 import { fromGqlCreateInput, fromGqlUpdateInput, toGqlUser } from '../api/userMapper.ts';
 import { parseCreateUserInput, parseUpdateUserInput } from '../api/userValidation.ts';
@@ -13,17 +14,25 @@ type AppResolvers = Resolvers & {
   Mutation: Required<MutationResolvers>;
 };
 
+/** Oldest first, with id as a tiebreaker, so the order is stable. */
+const USER_ORDER = [{ createdAt: 'asc' }, { id: 'asc' }] satisfies Prisma.UserOrderByWithRelationInput[];
+
+/** Prisma's error for an update or delete whose `where` matched no row. */
+function isRecordNotFound(error: unknown): boolean {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025';
+}
+
 export const resolvers = {
   Query: {
     users: async (_parent, _args, ctx) => {
       requireUsername(ctx.username);
-      const users = await ctx.users.list();
+      const users = await ctx.users.findMany({ orderBy: USER_ORDER });
       return users.map(toGqlUser);
     },
 
     user: async (_parent, args, ctx) => {
       requireUsername(ctx.username);
-      const user = await ctx.users.getById(args.id);
+      const user = await ctx.users.findUnique({ where: { id: args.id } });
       return user && toGqlUser(user);
     },
   },
@@ -39,20 +48,28 @@ export const resolvers = {
     createUser: async (_parent, args, ctx) => {
       requireUsername(ctx.username);
       const valid = parseCreateUserInput(args.input);
-      const created = await ctx.users.create(fromGqlCreateInput(valid));
+      const created = await ctx.users.create({ data: fromGqlCreateInput(valid) });
       return toGqlUser(created);
     },
 
     updateUser: async (_parent, args, ctx) => {
       requireUsername(ctx.username);
       const valid = parseUpdateUserInput(args.input);
-      const updated = await ctx.users.update(args.id, fromGqlUpdateInput(valid));
-      if (!updated) {
-        throw new GraphQLError(`User ${args.id} not found`, {
-          extensions: { code: 'NOT_FOUND' },
+      try {
+        const updated = await ctx.users.update({
+          where: { id: args.id },
+          // Set here rather than left to @updatedAt, so an empty update still changes it.
+          data: { ...fromGqlUpdateInput(valid), updatedAt: new Date() },
         });
+        return toGqlUser(updated);
+      } catch (error) {
+        if (isRecordNotFound(error)) {
+          throw new GraphQLError(`User ${args.id} not found`, {
+            extensions: { code: 'NOT_FOUND' },
+          });
+        }
+        throw error;
       }
-      return toGqlUser(updated);
     },
   },
 } satisfies AppResolvers;

@@ -1,21 +1,23 @@
 import assert from 'node:assert';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inMemoryCredentialStore } from './auth/inMemoryCredentialStore.ts';
 import { TOKEN_TTL_SECONDS } from './auth/token.ts';
 import { resolvers } from './schema/resolvers.ts';
+import { seedUsers } from './seedData.ts';
 import { startServer, type RunningServer } from './server.ts';
-import { InMemoryUserRepository } from './users/InMemoryUserRepository.ts';
-import { seedUsers } from './users/seed.ts';
+import { prisma, resetUsers } from './test/database.ts';
 
 const TOKEN_CONFIG = { secret: 'test-jwt-secret-at-least-32-characters!' };
 
+// The real Prisma delegate on the test database, reseeded before each test.
+const users = prisma.user;
+
 let server: RunningServer;
-let repo: InMemoryUserRepository;
 beforeEach(async () => {
-  repo = new InMemoryUserRepository(seedUsers);
+  await resetUsers();
   server = await startServer({
     port: 0,
-    users: repo,
+    users,
     credentials: inMemoryCredentialStore,
     tokenConfig: TOKEN_CONFIG,
   });
@@ -23,8 +25,12 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  // The delegate outlives each test, so its spies must be removed.
+  vi.restoreAllMocks();
   await server.stop();
 });
+
+afterAll(() => prisma.$disconnect());
 
 const LOGIN = `
   mutation ($username: String!, $password: String!) {
@@ -94,12 +100,9 @@ describe('HTTP server', () => {
     expect(body).toEqual({ data: { users: seedUsers.map(({ id }) => ({ id })) } });
   });
 
-  it('passes the given repository to resolvers through the context', async () => {
-    await repo.create({
-      firstName: 'Kate',
-      lastName: 'Moore',
-      email: 'kate.moore@example.com',
-      role: 'editor',
+  it('passes the given user store to resolvers through the context', async () => {
+    await users.create({
+      data: { firstName: 'Kate', lastName: 'Moore', email: 'kate.moore@example.com', role: 'editor' },
     });
 
     const body = await (await post({ query: '{ users { firstName } }' })).json();
@@ -154,7 +157,7 @@ describe('HTTP server', () => {
 
 describe('GraphQL authentication', () => {
   it('returns 401 with a GraphQL error and runs no resolver without a token', async () => {
-    const list = vi.spyOn(repo, 'list');
+    const list = vi.spyOn(users, 'findMany');
 
     const response = await postWithoutToken(USERS);
 
@@ -168,7 +171,7 @@ describe('GraphQL authentication', () => {
     });
 
     await expectUnauthenticated(response);
-    expect(await repo.list()).toHaveLength(seedUsers.length);
+    expect(await users.count()).toBe(seedUsers.length);
   });
 
   it('answers with a valid token in the Authorization header', async () => {
@@ -227,7 +230,7 @@ describe('GraphQL authentication', () => {
   it('returns 401 for a token signed by a server with another secret', async () => {
     const other = await startServer({
       port: 0,
-      users: repo,
+      users,
       credentials: inMemoryCredentialStore,
       tokenConfig: { secret: 'another-jwt-secret-of-32-characters!!' },
     });
@@ -284,12 +287,12 @@ describe('GraphQL authentication', () => {
     expect(await response.text()).not.toContain(seedUsers[0].email);
   });
 
-  it('gives resolvers the repository and the username from the token through the context', async () => {
-    const users = vi.spyOn(resolvers.Query, 'users');
+  it('gives resolvers the user store and the username from the token through the context', async () => {
+    const usersResolver = vi.spyOn(resolvers.Query, 'users');
     // Started after the spy, so the schema is built with it.
     const spied = await startServer({
       port: 0,
-      users: repo,
+      users,
       credentials: inMemoryCredentialStore,
       tokenConfig: TOKEN_CONFIG,
     });
@@ -300,8 +303,11 @@ describe('GraphQL authentication', () => {
         body: JSON.stringify(USERS),
       });
 
-      expect(users).toHaveBeenCalledOnce();
-      expect(users.mock.calls[0][2]).toMatchObject({ users: repo, username: 'admin' });
+      expect(usersResolver).toHaveBeenCalledOnce();
+      // toBe, not toMatchObject: the Prisma delegate is a proxy that deep matching cannot walk.
+      const ctx = usersResolver.mock.calls[0][2];
+      expect(ctx.users).toBe(users);
+      expect(ctx.username).toBe('admin');
     } finally {
       await spied.stop();
     }
@@ -395,7 +401,7 @@ describe('startup', () => {
     await expect(
       startServer({
         port: 0,
-        users: repo,
+        users,
         credentials: inMemoryCredentialStore,
         tokenConfig: { secret: 'too-short' },
       }),

@@ -1,10 +1,11 @@
 import type { CredentialStore } from './auth/CredentialStore.ts';
 import type { TokenService } from './auth/token.ts';
-import type { UserRepository } from './users/UserRepository.ts';
+import type { UserStore } from './db.ts';
 
 /** Shared by all resolvers during one GraphQL operation. */
 export interface AppContext {
-  users: UserRepository;
+  /** The Prisma `user` delegate. */
+  users: UserStore;
   /** Checked by the login mutation. */
   credentials: CredentialStore;
   /** Signs the token the login mutation returns. */

@@ -8,17 +8,17 @@ import express from 'express';
 import type { CredentialStore } from './auth/CredentialStore.ts';
 import { createTokenService, parseBearer, type TokenConfig } from './auth/token.ts';
 import type { AppContext } from './context.ts';
+import type { UserStore } from './db.ts';
 import { resolvers } from './schema/resolvers.ts';
 import { typeDefs } from './schema/typeDefs.ts';
-import type { UserRepository } from './users/UserRepository.ts';
 
 export const GRAPHQL_PATH = '/graphql';
 
 export interface ServerOptions {
   /** Port to listen on; 0 picks a free port. */
   port: number;
-  /** Shared by every request, so changes persist between requests. */
-  users: UserRepository;
+  /** The Prisma `user` delegate, shared by every request. */
+  users: UserStore;
   /** Checked by the login mutation. */
   credentials: CredentialStore;
   /** Signs the tokens login returns and verifies the ones requests send. */

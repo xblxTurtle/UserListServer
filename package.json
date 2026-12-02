@@ -12,15 +12,16 @@
     "start": "node src/index.ts",
     "codegen": "graphql-codegen --config codegen.ts",
     "codegen:check": "graphql-codegen --config codegen.ts --check",
-    "typecheck": "npm run codegen:check && tsc --noEmit",
-    "test": "vitest run",
+    "typecheck": "npm run codegen:check && npm run db:generate && tsc --noEmit",
+    "test": "npm run db:generate && vitest run",
     "hash-password": "node scripts/hash-password.ts",
     "db:generate": "prisma --config prisma7.config.ts generate",
     "db:migrate": "prisma --config prisma7.config.ts migrate dev",
     "db:deploy": "prisma --config prisma7.config.ts migrate deploy",
     "db:status": "prisma --config prisma7.config.ts migrate status",
     "db:reset": "prisma --config prisma7.config.ts migrate reset",
-    "db:seed": "prisma --config prisma7.config.ts db seed"
+    "db:seed": "prisma --config prisma7.config.ts db seed",
+    "postinstall": "npm run db:generate"
   },
   "dependencies": {
     "@apollo/server": "^5.5.2",

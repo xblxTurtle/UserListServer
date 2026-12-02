@@ -1,7 +1,7 @@
+import 'dotenv/config';
 import { inMemoryCredentialStore } from './auth/inMemoryCredentialStore.ts';
+import { createPrismaClient, requireDatabaseUrl } from './db.ts';
 import { startServer } from './server.ts';
-import { InMemoryUserRepository } from './users/InMemoryUserRepository.ts';
-import { seedUsers } from './users/seed.ts';
 
 const DEFAULT_PORT = 4000;
 
@@ -26,10 +26,13 @@ function readJwtSecret(value: string | undefined, production: boolean): string {
 
 try {
   const port = parsePort(process.env.PORT);
-  const users = new InMemoryUserRepository(seedUsers);
+  const prisma = createPrismaClient(requireDatabaseUrl('DATABASE_URL'));
+  // A query, not $connect(): the pg adapter connects lazily, so $connect() alone checks nothing.
+  // This way a wrong DATABASE_URL stops startup instead of failing the first request.
+  await prisma.$executeRaw`SELECT 1`;
   const production = process.env.NODE_ENV === 'production';
   const tokenConfig = { secret: readJwtSecret(process.env.JWT_SECRET, production) };
-  const { url } = await startServer({ port, users, credentials: inMemoryCredentialStore, tokenConfig });
+  const { url } = await startServer({ port, users: prisma.user, credentials: inMemoryCredentialStore, tokenConfig });
   console.log(`GraphQL server ready at ${url}`);
 } catch (error) {
   console.error('Failed to start server:', error);

@@ -1,13 +1,13 @@
 import assert from 'node:assert';
 import { ApolloServer } from '@apollo/server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CredentialStore } from '../auth/CredentialStore.ts';
 import { createTokenService } from '../auth/token.ts';
 import type { AppContext } from '../context.ts';
 import { resolvers } from './resolvers.ts';
 import { typeDefs } from './typeDefs.ts';
-import { InMemoryUserRepository } from '../users/InMemoryUserRepository.ts';
-import { seedUsers } from '../users/seed.ts';
+import { seedUsers } from '../seedData.ts';
+import { apiSeedUsers, prisma, resetUsers } from '../test/database.ts';
 
 const USER_FIELDS = 'id firstName lastName email role createdAt updatedAt';
 
@@ -48,18 +48,29 @@ const credentials: CredentialStore = {
 
 const tokens = createTokenService({ secret: 'test-jwt-secret-at-least-32-characters!' });
 
-let repo: InMemoryUserRepository;
+// The real Prisma delegate on the test database, reseeded before each test.
+const users = prisma.user;
 
-beforeEach(() => {
-  repo = new InMemoryUserRepository(seedUsers);
-});
+beforeEach(resetUsers);
+// The delegate outlives each test, so its spies must be removed.
+afterEach(() => vi.restoreAllMocks());
+afterAll(() => prisma.$disconnect());
+
+/** What the database holds now, in the order the API lists it. */
+function storedUsers() {
+  return users.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+}
+
+function storedUser(id: string) {
+  return users.findUnique({ where: { id } });
+}
 
 /**
  * A context logged in as admin, unless another username is given. `null` means the request had no
  * valid token (the context function verifies it before any resolver runs).
  */
 function context(username: string | null = 'admin'): AppContext {
-  return { users: repo, credentials, tokens, username };
+  return { users, credentials, tokens, username };
 }
 
 async function execute(query: string, variables?: Record<string, unknown>, username: string | null = 'admin') {
@@ -86,11 +97,11 @@ describe('GraphQL API', () => {
       const result = await run(USERS);
 
       expect(result.errors).toBeUndefined();
-      expect(result.data).toEqual({ users: seedUsers });
+      expect(result.data).toEqual({ users: apiSeedUsers });
     });
 
     it('returns an empty list when there are no users', async () => {
-      repo = new InMemoryUserRepository([]);
+      await users.deleteMany();
 
       const result = await run('query { users { id } }');
 
@@ -104,7 +115,7 @@ describe('GraphQL API', () => {
       const result = await run(USER, { id: seedUsers[1].id });
 
       expect(result.errors).toBeUndefined();
-      expect(result.data).toEqual({ user: seedUsers[1] });
+      expect(result.data).toEqual({ user: apiSeedUsers[1] });
     });
 
     it('returns null for an unknown id', async () => {
@@ -134,9 +145,9 @@ describe('GraphQL API', () => {
 
       const result = await run(USERS);
 
-      const users = (result.data as { users: { id: string }[] }).users;
-      expect(users).toHaveLength(seedUsers.length + 1);
-      expect(users.at(-1)?.id).toBe(createdUser.id);
+      const listed = (result.data as { users: { id: string }[] }).users;
+      expect(listed).toHaveLength(seedUsers.length + 1);
+      expect(listed.at(-1)?.id).toBe(createdUser.id);
     });
 
     it('trims names and role, and trims and lowercases email', async () => {
@@ -160,7 +171,7 @@ describe('GraphQL API', () => {
         expect(result.data).toBeNull();
         expect(errorCode(result)).toBe('BAD_USER_INPUT');
         expect(errorField(result)).toBe(field);
-        expect(await repo.list()).toHaveLength(seedUsers.length);
+        expect(await users.count()).toBe(seedUsers.length);
       });
     });
 
@@ -170,7 +181,7 @@ describe('GraphQL API', () => {
       expect(result.data).toBeNull();
       expect(errorCode(result)).toBe('BAD_USER_INPUT');
       expect(errorField(result)).toBe('email');
-      expect(await repo.list()).toHaveLength(seedUsers.length);
+      expect(await users.count()).toBe(seedUsers.length);
     });
 
     it('rejects a missing required field (GraphQL validation error)', async () => {
@@ -182,12 +193,13 @@ describe('GraphQL API', () => {
 
       expect(result.data).toBeUndefined();
       expect(errorCode(result)).toBe('GRAPHQL_VALIDATION_FAILED');
-      expect(await repo.list()).toHaveLength(seedUsers.length);
+      expect(await users.count()).toBe(seedUsers.length);
     });
   });
 
   describe('Mutation.updateUser', () => {
     const target = seedUsers[1];
+    const apiTarget = apiSeedUsers[1];
 
     it('updates only the provided fields', async () => {
       const result = await run(UPDATE_USER, { id: target.id, input: { firstName: 'Bobby' } });
@@ -200,9 +212,19 @@ describe('GraphQL API', () => {
         lastName: target.lastName,
         email: target.email,
         role: target.role,
-        createdAt: target.createdAt,
+        createdAt: apiTarget.createdAt,
       });
-      expect(await repo.getById(target.id)).toMatchObject({ firstName: 'Bobby' });
+      expect(await storedUser(target.id)).toMatchObject({ firstName: 'Bobby' });
+    });
+
+    it('sets a new updatedAt, even when the input is empty', async () => {
+      const result = await run(UPDATE_USER, { id: target.id, input: {} });
+
+      expect(result.errors).toBeUndefined();
+      const updated = (result.data as { updateUser: Record<string, string> }).updateUser;
+      expect(updated.createdAt).toBe(apiTarget.createdAt);
+      expect(Date.parse(updated.updatedAt)).toBeGreaterThan(target.updatedAt.getTime());
+      expect((await storedUser(target.id))?.updatedAt.toISOString()).toBe(updated.updatedAt);
     });
 
     it('trims and lowercases values like createUser', async () => {
@@ -273,39 +295,41 @@ describe('GraphQL API', () => {
       });
 
       expect(errorCode(result)).toBe('BAD_USER_INPUT');
-      expect(await repo.getById(target.id)).toEqual(target);
+      expect(await storedUser(target.id)).toEqual(target);
     });
   });
 });
 
-describe('what resolvers pass to the repository', () => {
+describe('what resolvers pass to Prisma', () => {
   const id = seedUsers[1].id;
 
   it('createUser stores validated input', async () => {
-    const create = vi.spyOn(repo, 'create');
+    const create = vi.spyOn(users, 'create');
     const input = { ...validCreateInput, firstName: ' Kate ', email: 'Kate.Moore@Example.com' };
     await run(CREATE_USER, { input });
 
-    expect(create.mock.calls).toStrictEqual([[validCreateInput]]);
+    expect(create.mock.calls).toStrictEqual([[{ data: validCreateInput }]]);
   });
 
-  it('createUser does not call the repository with invalid input', async () => {
-    const create = vi.spyOn(repo, 'create');
+  it('createUser does not call Prisma with invalid input', async () => {
+    const create = vi.spyOn(users, 'create');
     await run(CREATE_USER, { input: { ...validCreateInput, email: 'invalid' } });
 
     expect(create).not.toHaveBeenCalled();
   });
 
   it('updateUser stores validated input, without the omitted fields', async () => {
-    const update = vi.spyOn(repo, 'update');
+    const update = vi.spyOn(users, 'update');
     await run(UPDATE_USER, { id, input: { role: ' admin ' } });
 
     // toStrictEqual, so omitted fields must not arrive as `undefined` keys.
-    expect(update.mock.calls).toStrictEqual([[id, { role: 'admin' }]]);
+    expect(update.mock.calls).toStrictEqual([
+      [{ where: { id }, data: { role: 'admin', updatedAt: expect.any(Date) } }],
+    ]);
   });
 
-  it('updateUser does not call the repository with null', async () => {
-    const update = vi.spyOn(repo, 'update');
+  it('updateUser does not call Prisma with null', async () => {
+    const update = vi.spyOn(users, 'update');
     await run(UPDATE_USER, { id, input: { role: null } });
 
     expect(update).not.toHaveBeenCalled();
@@ -320,12 +344,12 @@ describe('what resolvers return', () => {
 
   it('users converts every user', async () => {
     const result = await Query.users({}, {}, context());
-    expect(result).toStrictEqual(seedUsers.map((user) => ({ ...apiUser, ...user })));
+    expect(result).toStrictEqual(apiSeedUsers.map((user) => ({ ...apiUser, ...user })));
   });
 
   it('user converts the user', async () => {
     const result = await Query.user({}, { id }, context());
-    expect(result).toStrictEqual({ ...apiUser, ...seedUsers[1] });
+    expect(result).toStrictEqual({ ...apiUser, ...apiSeedUsers[1] });
   });
 
   it('createUser converts the created user', async () => {
@@ -362,8 +386,8 @@ describe('authentication', () => {
     expect(Object.keys(Query)).not.toContain('me');
   });
 
-  it.each(guarded)('%s rejects with UNAUTHENTICATED (401) without a token and never reaches the repository', async (_name, resolve) => {
-    const calls = (['list', 'getById', 'create', 'update'] as const).map((method) => vi.spyOn(repo, method));
+  it.each(guarded)('%s rejects with UNAUTHENTICATED (401) without a token and never reaches Prisma', async (_name, resolve) => {
+    const calls = (['findMany', 'findUnique', 'create', 'update'] as const).map((method) => vi.spyOn(users, method));
 
     // Arguments don't matter: the token check runs first.
     const call = (resolve as (...args: unknown[]) => Promise<unknown>)({}, { id, input: validCreateInput }, context(null));
@@ -390,7 +414,7 @@ describe('authentication', () => {
     expect(result.errors?.[0]).toMatchObject({ message: 'Not logged in', extensions: { code: 'UNAUTHENTICATED' } });
     // The http extension sets the status only, and stays out of the response body.
     expect(result.errors?.[0]?.extensions?.http).toBeUndefined();
-    expect(await repo.list()).toEqual(seedUsers);
+    expect(await storedUsers()).toEqual(seedUsers);
   });
 
   describe('Mutation.login', () => {
